@@ -140,6 +140,25 @@ docker compose up --build -d
 | `GET` | `/media` / `/media/{file}` | List or fetch saved media |
 | `POST` | `/v1/images/generations` | OpenAI-compatible image generation endpoint |
 
+`/debug/ui` is also protected by `WA_META_AI_API_KEY` (it exposes visible chat titles).
+
+---
+
+## Testing
+
+Offline (no WhatsApp session needed — runs in CI):
+
+```bash
+pytest tests
+```
+
+Live against your logged-in session:
+
+```bash
+python tests/e2e_capture.py          # SDK: generate, ref-image, prompt isolation, text-only reply
+python tests/e2e_http.py --base http://127.0.0.1:8000   # REST: OpenAI-compat, async jobs, batch, media
+```
+
 ---
 
 ## Configuration (`.env`)

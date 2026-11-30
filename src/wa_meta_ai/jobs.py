@@ -75,9 +75,12 @@ class JobManager:
                 job.status = "failed"
             finally:
                 job.finished_at = datetime.now(timezone.utc).isoformat()
+                # Build the payload *after* status/finished_at are final, so a
+                # webhook receiver sees "completed" rather than "running".
+                payload = job.to_dict()
                 if webhook_url:
                     try:
-                        await asyncio.to_thread(_post_webhook, webhook_url, job.to_dict())
+                        await asyncio.to_thread(_post_webhook, webhook_url, payload)
                     except Exception:
                         pass
 

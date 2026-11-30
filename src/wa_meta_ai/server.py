@@ -75,6 +75,23 @@ def create_app(settings: Settings | None = None, start_browser: bool = True) -> 
     """Build the FastAPI application with optional browser lifecycle."""
     cfg = settings or Settings()
 
+    def _http_error(exc: Exception) -> HTTPException:
+        """Map browser failure modes onto meaningful HTTP responses.
+
+        Only ``RuntimeError`` used to be translated, so a timed-out generation, a
+        missing reference image, or a Playwright/network fault all escaped as an
+        opaque 500 with a traceback and no usable detail.
+        """
+        if isinstance(exc, TimeoutError):
+            return HTTPException(status_code=504, detail=f"Meta AI reply timed out: {exc}")
+        if isinstance(exc, FileNotFoundError):
+            return HTTPException(status_code=400, detail=str(exc))
+        if isinstance(exc, ValueError):
+            return HTTPException(status_code=400, detail=str(exc))
+        if isinstance(exc, RuntimeError):
+            return HTTPException(status_code=400, detail=str(exc))
+        return HTTPException(status_code=502, detail=f"{type(exc).__name__}: {exc}")
+
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         browser = WhatsAppBrowser(cfg)
@@ -165,11 +182,15 @@ def create_app(settings: Settings | None = None, start_browser: bool = True) -> 
     @app.get("/health")
     async def health(request: Request) -> dict[str, Any]:
         browser: WhatsAppBrowser = get_browser(request)
-        status = await browser.auth_status() if browser._page else "NOT_STARTED"
-        return {"ok": True, "auth_status": status}
+        if not browser.started:
+            return {"ok": True, "auth_status": "NOT_STARTED"}
+        # Single-shot check: this endpoint is polled every few seconds by the
+        # setup page, so it must not sit through the retry/liveness waits that
+        # a generation call uses.
+        return {"ok": True, "auth_status": await browser.auth_status(retries=1)}
 
     @app.get("/debug/ui")
-    async def debug_ui(request: Request) -> dict[str, Any]:
+    async def debug_ui(request: Request, _: None = Depends(verify_key)) -> dict[str, Any]:
         return await get_browser(request).debug_ui()
 
     @app.get("/auth/status")
@@ -230,8 +251,8 @@ def create_app(settings: Settings | None = None, start_browser: bool = True) -> 
                 continue_text=body.continue_text,
                 max_rounds=body.max_rounds,
             )
-        except RuntimeError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except (RuntimeError, TimeoutError, FileNotFoundError, ValueError, OSError) as exc:
+            raise _http_error(exc) from exc
 
     @app.post("/generate/batch")
     async def generate_batch(
@@ -273,8 +294,8 @@ def create_app(settings: Settings | None = None, start_browser: bool = True) -> 
                 timeout=body.timeout,
                 settle_sec=body.settle_sec,
             )
-        except RuntimeError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except (RuntimeError, TimeoutError, FileNotFoundError, ValueError, OSError) as exc:
+            raise _http_error(exc) from exc
 
     @app.get("/jobs")
     async def list_jobs(request: Request, limit: int = 50, _: None = Depends(verify_key)) -> dict[str, Any]:
@@ -294,8 +315,8 @@ def create_app(settings: Settings | None = None, start_browser: bool = True) -> 
         try:
             await get_browser(request).clear_chat(chat=body.chat)
             return {"cleared": True, "chat": body.chat}
-        except RuntimeError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except (RuntimeError, TimeoutError, FileNotFoundError, ValueError, OSError) as exc:
+            raise _http_error(exc) from exc
 
     @app.post("/extract")
     async def extract(body: ExtractRequest, request: Request, _: None = Depends(verify_key)) -> dict[str, Any]:
@@ -308,8 +329,8 @@ def create_app(settings: Settings | None = None, start_browser: bool = True) -> 
                 series=body.series,
                 output_dir=body.output_dir,
             )
-        except RuntimeError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except (RuntimeError, TimeoutError, FileNotFoundError, ValueError, OSError) as exc:
+            raise _http_error(exc) from exc
 
     @app.get("/media")
     async def list_media(
@@ -346,9 +367,12 @@ def create_app(settings: Settings | None = None, start_browser: bool = True) -> 
         prompt = body.prompt
         if body.n > 1 and str(body.n) not in prompt:
             prompt = f"Generate {body.n} different images: {prompt}"
-        result = await get_browser(request).generate(
-            prompt=prompt, fmt="png", target_count=body.n, auto_continue=True
-        )
+        try:
+            result = await get_browser(request).generate(
+                prompt=prompt, fmt="png", target_count=body.n, auto_continue=True
+            )
+        except (RuntimeError, TimeoutError, FileNotFoundError, ValueError, OSError) as exc:
+            raise _http_error(exc) from exc
         data: list[dict[str, Any]] = []
         base_url = str(request.base_url).rstrip("/")
         for item in result["media"]:

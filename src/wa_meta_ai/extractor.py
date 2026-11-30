@@ -25,6 +25,9 @@ MIME_EXT_MAP = {
     "video/quicktime": ".mov",
 }
 
+# File types that are treated as saved media when listing/indexing a folder.
+MEDIA_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".mp4", ".webm", ".mov"}
+
 FETCH_BLOB_JS = """
 async (blobUrl) => {
     const res = await fetch(blobUrl);
@@ -129,15 +132,37 @@ class MediaStore:
                 pass
         if not self.out_dir.exists():
             return
-        # Index existing media files in out_dir so dedup/numbering works even without manifest.json
+        # Index existing media files in out_dir so dedup/numbering works even
+        # without manifest.json. Custom-named files (name="hero") are indexed by
+        # their recorded sha256, and the generated meta_ai_NNNN_HEX naming is
+        # indexed by both counter and short hash, so a restart can neither
+        # re-save an existing asset nor hand out an already-used number.
         for p in sorted(self.out_dir.iterdir()):
             if not p.is_file() or p.name == "manifest.json":
                 continue
+            if p.suffix.lower() not in MEDIA_SUFFIXES:
+                continue
             stem_parts = p.stem.split("_")
-            if len(stem_parts) >= 4 and stem_parts[0] == "meta" and stem_parts[1] == "ai":
+            if (
+                len(stem_parts) >= 4
+                and stem_parts[0] == "meta"
+                and stem_parts[1] == "ai"
+            ):
                 if stem_parts[2].isdigit():
                     self.counter = max(self.counter, int(stem_parts[2]))
                 self.short_hashes.setdefault(stem_parts[3], p.name)
+            self._index_existing_file(p)
+
+    def _index_existing_file(self, path: Path) -> None:
+        """Record an on-disk file's content hash so it is never saved twice."""
+        if path.suffix.lower() not in MEDIA_SUFFIXES:
+            return
+        try:
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        except OSError:
+            return
+        self.hashes.setdefault(digest, path.name)
+        self.short_hashes.setdefault(digest[:8], path.name)
 
     def _save_manifest(self) -> None:
         if not self.save_manifest:
@@ -200,6 +225,39 @@ class MediaStore:
             raw_out = raw
             ext = sniff_ext(raw, mime, kind)
 
+        # Dedup on the saved payload as well as the source bytes. A converted
+        # file on disk no longer matches the source hash, so a restart (where
+        # the manifest is off by default and only converted files remain) used
+        # to re-save every already-downloaded image under a new name.
+        out_digest = hashlib.sha256(raw_out).hexdigest()
+        if out_digest != digest:
+            existing_name = self.hashes.get(out_digest) or self.short_hashes.get(out_digest[:8])
+            if existing_name:
+                existing_path = (self.out_dir / existing_name).resolve()
+                if existing_path.exists():
+                    for item in self.items:
+                        if item.get("filename") == existing_name:
+                            return False, item
+                    rel_url = (
+                        f"/media/{self.series}/{existing_name}"
+                        if self.series
+                        else f"/media/{existing_name}"
+                    )
+                    return False, {
+                        "filename": existing_name,
+                        "url": rel_url,
+                        "path": str(existing_path),
+                        "series": self.series,
+                        "chat": chat,
+                        "prompt": prompt,
+                        "kind": kind,
+                        "width": width,
+                        "height": height,
+                        "bytes": existing_path.stat().st_size,
+                        "sha256": digest,
+                        "source_url": source_url,
+                    }
+
         self.counter += 1
         safe_name = "".join(c for c in name if c.isalnum() or c in ("-", "_")).strip("_-")
         if safe_name:
@@ -213,6 +271,13 @@ class MediaStore:
                 filename = candidate
         else:
             filename = f"meta_ai_{self.counter:04d}_{digest[:8]}{ext}"
+            # The counter is derived from files on disk, so a folder that was
+            # edited externally (deleted files, copied assets, or a manifest
+            # written by an older version) can produce the same numbered name
+            # twice. Advance until the name is genuinely free.
+            while (self.out_dir / filename).exists():
+                self.counter += 1
+                filename = f"meta_ai_{self.counter:04d}_{digest[:8]}{ext}"
         dest = (self.out_dir / filename).resolve()
         dest.write_bytes(raw_out)
 
@@ -233,7 +298,9 @@ class MediaStore:
             "created_at": datetime.now(timezone.utc).isoformat(),
         }
         self.hashes[digest] = filename
+        self.hashes[out_digest] = filename
         self.short_hashes[digest[:8]] = filename
+        self.short_hashes[out_digest[:8]] = filename
         self.items.append(record)
         self._save_manifest()
         return True, record

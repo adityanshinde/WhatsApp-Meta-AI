@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, master]
+    branches: [main, master, dev]
   pull_request:
 
 jobs:
@@ -18,11 +18,11 @@ jobs:
       - name: Compile check
         run: python -m compileall -q src tests
       - name: Run pytest suite
-        run: pytest -v tests/test_api.py
+        run: pytest -v tests/test_api.py tests/test_row_resolution.py tests/test_regressions.py
       - name: Build wheel & verify clean install
         run: |
           python -m build
           python -m venv /tmp/clean-venv
           /tmp/clean-venv/bin/pip install dist/*.whl pytest
           /tmp/clean-venv/bin/wa-meta-ai --help
-          /tmp/clean-venv/bin/pytest -v tests/test_api.py
+          /tmp/clean-venv/bin/pytest -v tests/test_api.py tests/test_regressions.py

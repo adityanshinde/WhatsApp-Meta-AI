@@ -6,34 +6,60 @@ import os
 from typing import Any
 
 import httpx
-from mcp.server.fastmcp import FastMCP
+
+try:  # mcp >= 2.0 renamed FastMCP to MCPServer (module moved too)
+    from mcp.server.mcpserver import MCPServer as _MCPServer
+except ImportError:  # mcp 1.x
+    from mcp.server.fastmcp import FastMCP as _MCPServer  # type: ignore[assignment]
 
 from .browser import WhatsAppBrowser
 from .config import Settings
 from .extractor import MediaStore
 
 
-def create_mcp_server(settings: Settings | None = None) -> FastMCP:
-    """Create a FastMCP server exposing WhatsApp Meta AI tools.
+def create_mcp_server(settings: Settings | None = None) -> Any:
+    """Create an MCP server exposing WhatsApp Meta AI tools.
+
+    Importing ``FastMCP`` unconditionally used to crash the whole ``wa-meta-ai
+    mcp`` entry point on mcp 2.x, where the class was renamed to ``MCPServer``
+    and moved to ``mcp.server.mcpserver``. Both are supported here so the
+    declared ``mcp>=1.0.0`` range actually works.
 
     If `wa-meta-ai serve` is already running on `http://<host>:<port>`, tool calls
     automatically proxy to it so Chromium's `wa_profile/` is never locked by two processes.
     """
     cfg = settings or Settings()
-    mcp = FastMCP("wa-meta-ai")
+    mcp = _MCPServer("wa-meta-ai")
     state: dict[str, WhatsAppBrowser | None] = {"browser": None}
     base_url = f"http://{cfg.host}:{cfg.port}"
 
-    async def _try_http(method: str, path: str, json_body: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    async def _try_http(
+        method: str, path: str, json_body: dict[str, Any] | None = None, timeout: float = 600.0
+    ) -> dict[str, Any] | None:
+        """Proxy through a running ``wa-meta-ai serve`` instance, if there is one.
+
+        A connection failure means no server is running, so the caller falls back
+        to driving the browser directly. A server that *answered* with an error
+        (bad API key, WhatsApp not logged in, chat not found) is surfaced as-is:
+        silently falling back would spawn a second Chromium on the same profile
+        and replace a clear error with a opaque profile-lock failure.
+        """
         headers = {"X-API-Key": cfg.api_key} if cfg.api_key else {}
         try:
-            async with httpx.AsyncClient(base_url=base_url, timeout=600.0, headers=headers) as client:
+            async with httpx.AsyncClient(base_url=base_url, timeout=timeout, headers=headers) as client:
                 r = await client.request(method, path, json=json_body)
-                if r.status_code < 400:
-                    return r.json()
         except httpx.HTTPError:
             return None
-        return None
+        if r.status_code < 400:
+            try:
+                return r.json()
+            except ValueError:
+                return None
+        try:
+            detail = r.json().get("detail", r.text)
+        except ValueError:
+            detail = r.text
+        raise RuntimeError(f"wa-meta-ai server returned {r.status_code}: {detail}")
 
     async def get_browser() -> WhatsAppBrowser:
         if state["browser"] is None:
